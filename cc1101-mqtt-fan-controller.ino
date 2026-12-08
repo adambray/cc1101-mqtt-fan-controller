@@ -78,11 +78,14 @@
 // -------------------------------------------------------------------------------
 // Fan config (these may change based on your fan model)
 // -------------------------------------------------------------------------------
-#define RF_FREQUENCY 303.87         // Used for RX and TX
+#define RF_FREQUENCY 304.0          // Used for RX and TX
 #define RF_PROTOCOL 11              // Used for TX, and to identify relevant RX commands
 #define RF_REPEATS 10               // Used for TX, and to identify relevant RX commands
 #define RF_BITLENGTH 24             // Used for TX, and to identify relevant RX commands
 #define RF_DELAY 384                // Used for TX, and to identify relevant RX commands
+
+// #define RF_DEBUG                    // Logs RSSI / RX pin activity once a second; comment out when done
+// #define RF_SCAN                  // Sweeps frequencies to find the remote's; comment out when done (replaces normal RX/TX while on)
 
 enum FanSpeed {
   SPEED_OFF   = 0,
@@ -184,6 +187,15 @@ void loop() {
   }
   mqttClient.loop();
 
+#ifdef RF_SCAN
+  RfScan();
+  return;
+#endif
+
+#ifdef RF_DEBUG
+  RfDebug();
+#endif
+
   if (mySwitch.available()) {
     HandleIncomingRfSignal();
 
@@ -194,6 +206,120 @@ void loop() {
     mySwitch.resetAvailable();
   }
 }
+
+// -------------------------------------------------------------------------------
+// RfDebug() - TEMPORARY receive diagnostics; comment out RF_DEBUG above when done
+//
+// Once a second logs the strongest RSSI seen (jumps up while a remote button is held
+// down if the radio is hearing it) and how many times the GDO2/RX pin changed level
+// (0 means the ESP32 isn't getting any data from the CC1101)
+// -------------------------------------------------------------------------------
+#ifdef RF_DEBUG
+void RfDebug() {
+  static unsigned long lastReport = 0;
+  static unsigned long edges = 0;
+  static unsigned long edges0 = 0;
+  static int lastLevel = LOW;
+  static int lastLevel0 = LOW;
+  static int peakRssi = -200;
+
+  int level = digitalRead(RX_PIN);
+  if (level != lastLevel) {
+    edges++;
+    lastLevel = level;
+  }
+
+  // GDO0 (wired to TX_PIN) carries the same demodulated data in RX mode, so it's a
+  // second chance to see data if the GDO2 wire is the problem
+  int level0 = digitalRead(TX_PIN);
+  if (level0 != lastLevel0) {
+    edges0++;
+    lastLevel0 = level0;
+  }
+
+  int rssi = ELECHOUSE_cc1101.getRssi();
+  if (rssi > peakRssi) {
+    peakRssi = rssi;
+  }
+
+  if (millis() - lastReport >= 1000) {
+    LogPrint("RF debug: peak RSSI ");
+    LogPrint(peakRssi);
+    LogPrint(" dBm, GDO2/RX pin changes ");
+    LogPrint(edges);
+    LogPrint(", GDO0/TX pin changes ");
+    LogPrint(edges0);
+    LogPrint(", MHz ");
+    LogPrintln(ELECHOUSE_cc1101.getMHZ());
+
+    lastReport = millis();
+    edges = 0;
+    edges0 = 0;
+    peakRssi = -200;
+  }
+}
+#endif
+
+// -------------------------------------------------------------------------------
+// RfScan() - TEMPORARY frequency finder; comment out RF_SCAN above when done
+//
+// Steps through the frequencies the CC1101 supports (300-348 and 387-464 MHz), keeping the
+// strongest RSSI seen at each one, and logs the top 3 after every pass (about 3 seconds).
+// Hold a remote button down (right next to the antenna) for the whole scan: the frequency
+// that keeps coming out on top, well above the ~-85 dBm noise floor, is the remote's.
+// Peaks accumulate until the board is rebooted.
+// -------------------------------------------------------------------------------
+#ifdef RF_SCAN
+void RfScan() {
+  const float STEP_MHZ = 0.2;
+  const int BINS_LOW = 240;      // 300.0 - 347.8 MHz
+  const int BINS_HIGH = 386;     // 387.0 - 464.0 MHz
+  const int BINS = BINS_LOW + BINS_HIGH;
+  static int peaks[BINS];
+  static bool initialized = false;
+
+  if (!initialized) {
+    for (int i = 0; i < BINS; i++) {
+      peaks[i] = -200;
+    }
+    initialized = true;
+  }
+
+  for (int i = 0; i < BINS; i++) {
+    float mhz = (i < BINS_LOW) ? 300.0 + i * STEP_MHZ : 387.0 + (i - BINS_LOW) * STEP_MHZ;
+    ELECHOUSE_cc1101.SetRx(mhz);
+    delayMicroseconds(1500);            // auto-calibration + RSSI settling
+
+    unsigned long start = micros();
+    while (micros() - start < 3000) {   // catch a burst from the remote
+      int rssi = ELECHOUSE_cc1101.getRssi();
+      if (rssi > peaks[i]) {
+        peaks[i] = rssi;
+      }
+    }
+  }
+
+  // Report the 3 strongest bins so far
+  bool used[BINS] = {false};
+  LogPrintln("RF scan, strongest so far:");
+  for (int rank = 0; rank < 3; rank++) {
+    int best = -1;
+    for (int i = 0; i < BINS; i++) {
+      if (!used[i] && (best < 0 || peaks[i] > peaks[best])) {
+        best = i;
+      }
+    }
+    used[best] = true;
+
+    float mhz = (best < BINS_LOW) ? 300.0 + best * STEP_MHZ : 387.0 + (best - BINS_LOW) * STEP_MHZ;
+    LogPrint("  ");
+    LogPrint(mhz);
+    LogPrint(" MHz: ");
+    LogPrint(peaks[best]);
+    LogPrintln(" dBm");
+  }
+}
+#endif
 
 // -------------------------------------------------------------------------------
 // InitWifi()
@@ -333,16 +459,18 @@ void InitMQTT() {
 void InitCC1101() {
   ELECHOUSE_cc1101.setSpiPin(SCK_PIN, MISO_PIN, MOSI_PIN, SS_PIN);
 
-  if (ELECHOUSE_cc1101.getCC1101()) {       
+  // Init() starts the SPI bus (newer versions of the driver lib don't do it in getCC1101()),
+  // so it must run before the connection check
+  ELECHOUSE_cc1101.Init();
+
+  if (ELECHOUSE_cc1101.getCC1101()) {
     LogPrintln("\nCC1101 connection OK");
     mqttClient.publish(CC1101_TOPIC, "OK", true);
   }
   else{
     LogPrintln("\nCC1101 connection error");
     mqttClient.publish(CC1101_TOPIC, "error", true);
-  }  
-
-  ELECHOUSE_cc1101.Init();  
+  }
 
   LogPrint("CC1101 using ");
   LogPrintln(RF_FREQUENCY);
